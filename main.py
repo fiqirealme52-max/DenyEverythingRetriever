@@ -3,8 +3,8 @@
 import math
 import os
 import random
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 S = 2  # supersample factor: design at 1024, render at 2048
 W = 1024 * S
@@ -29,6 +29,244 @@ NOSE = (58, 36, 21)
 
 LW = 12 * S          # main outline width at render size
 LW_THIN = 5 * S
+
+
+class Canvas:
+    """Pure-stdlib raster canvas with the small ImageDraw-style API used
+    below (ellipse / rounded_rectangle / polygon / line / arc /
+    rectangle). Shapes are polygon-approximated and scanline-filled
+    with slice assignment per span; no per-pixel fill loops."""
+
+    def __init__(self, width, height, background):
+        self.width = width
+        self.height = height
+        self.buf = bytearray(bytes(background) * (width * height))
+
+    def _fill_polygon(self, points, fill):
+        if fill is None or len(points) < 3:
+            return
+        colour = bytes(fill)
+        edges = []
+        count = len(points)
+        for i in range(count):
+            x1, y1 = points[i]
+            x2, y2 = points[(i + 1) % count]
+            if y1 == y2:
+                continue
+            if y1 > y2:
+                x1, y1, x2, y2 = x2, y2, x1, y1
+            edges.append((y1, y2, x1, (x2 - x1) / (y2 - y1)))
+        if not edges:
+            return
+        edges.sort(key=lambda edge: edge[0])
+        y_lo = max(0, int(math.floor(min(edge[0] for edge in edges))))
+        y_hi = min(self.height - 1,
+                   int(math.ceil(max(edge[1] for edge in edges))) - 1)
+        active = []
+        index = 0
+        buf = self.buf
+        width = self.width
+        for y in range(y_lo, y_hi + 1):
+            centre_y = y + 0.5
+            while index < len(edges) and edges[index][0] <= centre_y:
+                active.append(edges[index])
+                index += 1
+            if active:
+                active = [edge for edge in active if edge[1] > centre_y]
+            if len(active) < 2:
+                continue
+            crossings = sorted(edge[2] + (centre_y - edge[0]) * edge[3]
+                               for edge in active)
+            row = y * width * 3
+            for i in range(0, len(crossings) - 1, 2):
+                x0 = int(math.ceil(crossings[i] - 0.5))
+                x1 = int(math.ceil(crossings[i + 1] - 0.5))
+                if x1 <= 0 or x0 >= width:
+                    continue
+                x0 = max(0, x0)
+                x1 = min(width, x1)
+                if x1 > x0:
+                    offset = row + x0 * 3
+                    buf[offset:offset + (x1 - x0) * 3] = colour * (x1 - x0)
+
+    def _ellipse_points(self, box, shrink=0.0):
+        x0, y0, x1, y1 = box
+        cx = (x0 + x1) / 2
+        cy = (y0 + y1) / 2
+        rx = (x1 - x0) / 2 - shrink
+        ry = (y1 - y0) / 2 - shrink
+        if rx <= 0 or ry <= 0:
+            return None
+        segments = max(24, min(160, int(max(rx, ry) * 0.9)))
+        return [(cx + rx * math.cos(2 * math.pi * i / segments),
+                 cy + ry * math.sin(2 * math.pi * i / segments))
+                for i in range(segments)]
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        if outline is not None and width and width > 0:
+            outer = self._ellipse_points(box)
+            if outer is not None:
+                self._fill_polygon(outer, outline)
+            if fill is not None:
+                inner = self._ellipse_points(box, float(width))
+                if inner is not None:
+                    self._fill_polygon(inner, fill)
+        elif fill is not None:
+            points = self._ellipse_points(box)
+            if points is not None:
+                self._fill_polygon(points, fill)
+
+    def _rounded_points(self, box, radius, shrink=0.0):
+        x0, y0, x1, y1 = box
+        x0 += shrink
+        y0 += shrink
+        x1 -= shrink
+        y1 -= shrink
+        if x1 <= x0 or y1 <= y0:
+            return None
+        r = max(0.0, min(radius - shrink, (x1 - x0) / 2, (y1 - y0) / 2))
+        if r <= 0:
+            return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        segments = max(6, min(40, int(r * 0.6)))
+        points = []
+        corners = [(x0 + r, y0 + r, 180), (x1 - r, y0 + r, 270),
+                   (x1 - r, y1 - r, 0), (x0 + r, y1 - r, 90)]
+        for cx, cy, start in corners:
+            for i in range(segments + 1):
+                angle = math.radians(start + 90 * i / segments)
+                points.append((cx + r * math.cos(angle),
+                               cy + r * math.sin(angle)))
+        return points
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None,
+                          width=1):
+        if outline is not None and width and width > 0:
+            outer = self._rounded_points(box, radius)
+            if outer is not None:
+                self._fill_polygon(outer, outline)
+            if fill is not None:
+                inner = self._rounded_points(box, radius, float(width))
+                if inner is not None:
+                    self._fill_polygon(inner, fill)
+        elif fill is not None:
+            points = self._rounded_points(box, radius)
+            if points is not None:
+                self._fill_polygon(points, fill)
+
+    def _fill_rect(self, x0, y0, x1, y1, fill):
+        # inclusive bounds, clipped to the canvas
+        x0 = max(0, x0)
+        y0 = max(0, y0)
+        x1 = min(self.width - 1, x1)
+        y1 = min(self.height - 1, y1)
+        if x1 < x0 or y1 < y0 or fill is None:
+            return
+        colour = bytes(fill) * (x1 - x0 + 1)
+        stride = self.width * 3
+        for y in range(y0, y1 + 1):
+            offset = y * stride + x0 * 3
+            self.buf[offset:offset + len(colour)] = colour
+
+    def rectangle(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (int(round(value)) for value in box)
+        self._fill_rect(x0, y0, x1, y1, fill)
+        if outline is not None and width and width > 0:
+            w = int(width)
+            self._fill_rect(x0, y0, x1, y0 + w - 1, outline)
+            self._fill_rect(x0, y1 - w + 1, x1, y1, outline)
+            self._fill_rect(x0, y0, x0 + w - 1, y1, outline)
+            self._fill_rect(x1 - w + 1, y0, x1, y1, outline)
+
+    def polygon(self, points, fill=None, outline=None, width=1):
+        self._fill_polygon(points, fill)
+        if outline is not None and points:
+            self.line(list(points) + [points[0]], fill=outline, width=width)
+
+    def line(self, points, fill=None, width=1, joint=None):
+        if fill is None or not points:
+            return
+        radius = width / 2
+        for i in range(len(points) - 1):
+            x1, y1 = points[i]
+            x2, y2 = points[i + 1]
+            dx = x2 - x1
+            dy = y2 - y1
+            length = math.hypot(dx, dy)
+            if length == 0:
+                continue
+            nx = -dy / length * radius
+            ny = dx / length * radius
+            self._fill_polygon([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+                                (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)],
+                               fill)
+        # round caps and joints
+        for x, y in points:
+            circle = self._ellipse_points(
+                [x - radius, y - radius, x + radius, y + radius])
+            if circle is not None:
+                self._fill_polygon(circle, fill)
+
+    def arc(self, box, start, end, fill=None, width=1):
+        x0, y0, x1, y1 = box
+        cx = (x0 + x1) / 2
+        cy = (y0 + y1) / 2
+        # stroke grows inward from the bounding ellipse
+        rx = max(1.0, (x1 - x0) / 2 - width / 2)
+        ry = max(1.0, (y1 - y0) / 2 - width / 2)
+        sweep = (end - start) % 360 or 360
+        approx = sweep / 360 * 2 * math.pi * math.sqrt((rx * rx + ry * ry) / 2)
+        steps = max(8, min(220, int(approx / 4) + 1))
+        points = []
+        for i in range(steps + 1):
+            angle = math.radians(start + sweep * i / steps)
+            points.append((cx + rx * math.cos(angle),
+                           cy + ry * math.sin(angle)))
+        self.line(points, fill=fill, width=width)
+
+    def to_png(self, out_width, out_height):
+        """Box-average downscale (integer factor) and encode a PNG."""
+        factor_x = self.width // out_width
+        factor_y = self.height // out_height
+        stride = self.width * 3
+        rows = []
+        if factor_x == 2 and factor_y == 2:
+            for oy in range(out_height):
+                top = self.buf[(2 * oy) * stride:(2 * oy + 1) * stride]
+                bottom = self.buf[(2 * oy + 1) * stride:(2 * oy + 2) * stride]
+                out = bytearray(out_width * 3)
+                for channel in range(3):
+                    a = top[channel::6]
+                    b = top[channel + 3::6]
+                    c = bottom[channel::6]
+                    d = bottom[channel + 3::6]
+                    out[channel::3] = bytes(
+                        (p + q + r + s + 2) // 4
+                        for p, q, r, s in zip(a, b, c, d))
+                rows.append(b"\x00" + bytes(out))
+        else:
+            for oy in range(out_height):
+                out = bytearray(out_width * 3)
+                for ox in range(out_width):
+                    for channel in range(3):
+                        total = 0
+                        for dy in range(factor_y):
+                            base = ((oy * factor_y + dy) * self.width
+                                    + ox * factor_x) * 3 + channel
+                            for dx in range(factor_x):
+                                total += self.buf[base + dx * 3]
+                        out[ox * 3 + channel] = total // (factor_x * factor_y)
+                rows.append(b"\x00" + bytes(out))
+        raw = b"".join(rows)
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        header = struct.pack(">IIBBBBB", out_width, out_height,
+                             8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(raw, 9))
+                + chunk(b"IEND", b""))
 
 
 def b(box):
@@ -389,9 +627,9 @@ def draw_guilt(d):
 
 
 def render():
-    img = Image.new("RGB", (W, W), WALL)
-    d = ImageDraw.Draw(img)
-    pictures = list(draw_background(d))
+    canvas = Canvas(W, W, WALL)
+    d = canvas
+    draw_background(d)
     draw_sofa(d)
     draw_tail(d)
     draw_dog_body(d)
@@ -402,13 +640,11 @@ def render():
     draw_foreground(d)
     draw_airborne(d)
     draw_guilt(d)
-    for layer, x, y in pictures:
-        img.paste(layer, ((x - 85) * S, (y - 75) * S), layer)
-    return img.resize((1024, 1024), Image.LANCZOS)
+    return canvas.to_png(1024, 1024)
 
 
 def main():
-    img = render()
+    png = render()
     candidates = ["/output/entry.png",
                   os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "output", "entry.png")]
@@ -416,8 +652,9 @@ def main():
     for path in candidates:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            img.save(path, format="PNG", optimize=True)
-            print(f"wrote {path} ({os.path.getsize(path)} bytes)")
+            with open(path, "wb") as handle:
+                handle.write(png)
+            print(f"wrote {path} ({len(png)} bytes)")
             return
         except OSError as err:
             last_err = err

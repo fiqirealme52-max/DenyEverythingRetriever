@@ -11,7 +11,8 @@
 python3 main.py
 ```
 
-Requires Python 3 and Pillow. The program renders deterministically at
+Requires Python 3 only (standard library, no dependencies). The program
+renders deterministically at
 2048x2048 and downscales to a 1024x1024 PNG, written to `/output/entry.png`
 (or `output/entry.png` next to `main.py` if `/output` is not writable).
 
